@@ -22,5 +22,8 @@
   },
   "1.0.0": {
     "en": "Added support for the 2.0.0 Firmware API and improved code structure"
+  },
+  "1.0.1": {
+    "en": "Added missing node-fetch dependency"
   }
 }
