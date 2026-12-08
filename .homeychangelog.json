@@ -25,5 +25,8 @@
   },
   "1.0.1": {
     "en": "Added missing node-fetch dependency"
+  },
+  "1.1.0": {
+    "en": "Converted the app to TypeScript and improved code structure"
   }
 }
