@@ -1,8 +1,43 @@
-'use strict';
+import type Homey from 'homey';
+import { resolveFetch } from './authentication';
+import { DEFAULT_TIMEOUT, HEARTBEAT_TIMEOUT } from './constants';
+import { parseSSE, toAsyncIterable } from '../common/sse';
+import refreshDeviceIP from '../common/ipRefresh';
+import type {
+  AuthScheme, FetchFn, LiveData, WhatWattError,
+} from '../common/types';
 
-const { detectAuthScheme, createAuthenticatedFetch } = require('./authentication');
-const { DEFAULT_TIMEOUT, HEARTBEAT_TIMEOUT } = require('./constants');
-const { parseSSE, toAsyncIterable, refreshDeviceIP } = require('./utils');
+/** Homey's timer wrappers, so timers are cleared when the app stops. */
+type HomeyTimers = Pick<Homey.App['homey'], 'setTimeout' | 'clearTimeout' | 'setInterval' | 'clearInterval'>;
+
+/** Options for {@link WhatWattEventStream}. */
+export interface WhatWattEventStreamOptions {
+  homey: HomeyTimers;
+  host: string;
+  port?: number;
+  https?: boolean;
+  username?: string;
+  password?: string;
+  authScheme?: 'auto' | AuthScheme;
+  heartbeatTimeout?: number;
+  logger?: (message: string) => void;
+  onData: (data: LiveData) => void | Promise<void>;
+  onConnect?: () => void;
+  onError?: (error: Error) => void;
+  onDisconnect?: () => void;
+  /** Device and driver, used to re-discover the address before each reconnect. */
+  device?: Homey.Device;
+  driver?: Homey.Driver;
+}
+
+/** Connection settings that can change while the stream is running. */
+export interface EventStreamSettings {
+  host?: string;
+  port?: number;
+  https?: boolean;
+  username?: string;
+  password?: string;
+}
 
 /**
  * whatwatt Go Event Stream Manager
@@ -11,8 +46,65 @@ const { parseSSE, toAsyncIterable, refreshDeviceIP } = require('./utils');
  * fetch and manual SSE parsing. Supports both Digest (firmware 1.10+) and
  * Basic (older firmware) auth via probe-and-select. Node.js compatible.
  */
-class WhatwattEventStream {
-  constructor(options) {
+export default class WhatWattEventStream {
+
+  private readonly homey: HomeyTimers;
+
+  private host: string;
+
+  private port: number;
+
+  private https: boolean;
+
+  private username: string | undefined;
+
+  private password: string | undefined;
+
+  private readonly authScheme: 'auto' | AuthScheme;
+
+  private readonly onData: (data: LiveData) => void | Promise<void>;
+
+  private readonly onConnect: (() => void) | undefined;
+
+  private readonly onError: ((error: Error) => void) | undefined;
+
+  private readonly onDisconnect: (() => void) | undefined;
+
+  private readonly logger: (message: string) => void;
+
+  private readonly device: Homey.Device | undefined;
+
+  private readonly driver: Homey.Driver | undefined;
+
+  private abortController: AbortController | null = null;
+
+  private readPromise: Promise<void> | null = null;
+
+  private authenticatedFetch: FetchFn | null = null;
+
+  private authSchemeDetected: AuthScheme | null = null;
+
+  private intentionallyStopped = false;
+
+  private isConnected = false;
+
+  private reconnectAttempts = 0;
+
+  private readonly maxReconnectAttempts = 10;
+
+  private readonly reconnectDelay = 5000;
+
+  private reconnectTimer: NodeJS.Timeout | null = null;
+
+  private lastDataReceived: number | null = null;
+
+  private readonly heartbeatTimeout: number;
+
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+
+  private readonly heartbeatCheckInterval = 60000;
+
+  constructor(options: WhatWattEventStreamOptions) {
     this.homey = options.homey;
     this.host = options.host;
     this.port = options.port || 80;
@@ -29,60 +121,51 @@ class WhatwattEventStream {
     this.device = options.device;
     this.driver = options.driver;
 
-    this._abortController = null;
-    this._readPromise = null;
-    this._authenticatedFetch = null;
-    this._authSchemeDetected = null;
-    this._intentionallyStopped = false;
-    this.isConnected = false;
-    this.reconnectAttempts = 0;
-    this.maxReconnectAttempts = 10;
-    this.reconnectDelay = 5000;
-    this.reconnectTimer = null;
-
-    this.lastDataReceived = null;
     this.heartbeatTimeout = options.heartbeatTimeout ?? HEARTBEAT_TIMEOUT;
-    this.heartbeatTimer = null;
-    this.heartbeatCheckInterval = 60000;
   }
 
   /**
    * Establishes SSE connection to the device live endpoint.
    * Detects auth scheme if password is set. Reconnects automatically on failure.
+   *
+   * The returned promise only settles when the stream ends, so callers that must not
+   * block should not await it.
    */
-  async start() {
-    if (this._abortController) {
+  async start(): Promise<void> {
+    if (this.abortController) {
       this.logger('Event stream already active, stopping existing connection first');
       this.stop();
     }
 
-    this._intentionallyStopped = false;
-    this._abortController = new AbortController();
+    this.intentionallyStopped = false;
+    this.abortController = new AbortController();
 
     const protocol = this.https ? 'https' : 'http';
     const streamUrl = `${protocol}://${this.host}:${this.port}/api/v1/live`;
 
     try {
-      let fetchFn = fetch;
-      if (this.password) {
-        if (!this._authenticatedFetch) {
-          let scheme = this._authSchemeDetected;
-          if (this.authScheme === 'auto' || !scheme) {
-            scheme = await detectAuthScheme(this.host, this.port, this.https, DEFAULT_TIMEOUT);
-            this._authSchemeDetected = scheme;
-          } else {
-            scheme = this.authScheme;
-          }
-          this._authenticatedFetch = createAuthenticatedFetch(this.username || '', this.password, scheme);
-        }
-        fetchFn = this._authenticatedFetch;
+      let fetchFn = this.authenticatedFetch;
+      if (!fetchFn) {
+        const resolved = await resolveFetch({
+          host: this.host,
+          port: this.port,
+          https: this.https,
+          username: this.username,
+          password: this.password,
+          authScheme: this.authScheme,
+          timeout: DEFAULT_TIMEOUT,
+        }, this.authSchemeDetected);
+        this.authSchemeDetected = resolved.scheme;
+        // Cache only an authenticated fetch, matching the API client.
+        if (resolved.scheme) this.authenticatedFetch = resolved.fetchFn;
+        fetchFn = resolved.fetchFn;
       }
 
       this.logger(`Starting event stream from: ${streamUrl}`);
 
       const response = await fetchFn(streamUrl, {
         method: 'GET',
-        signal: this._abortController.signal,
+        signal: this.abortController.signal,
         headers: {
           Accept: 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -91,11 +174,11 @@ class WhatwattEventStream {
       });
 
       if (response.status === 401) {
-        const err = new Error('Event stream authentication failed');
+        const err: WhatWattError = new Error('Event stream authentication failed');
         err.isUnauthorized = true;
         err.statusCode = 401;
         if (this.onError) this.onError(err);
-        if (!this._intentionallyStopped) this._scheduleReconnect();
+        if (!this.intentionallyStopped) this.scheduleReconnect();
         return;
       }
 
@@ -106,17 +189,17 @@ class WhatwattEventStream {
       this.logger('Event stream connected');
       this.isConnected = true;
       this.reconnectAttempts = 0;
-      this._startHeartbeat();
+      this.startHeartbeat();
       if (this.onConnect) this.onConnect();
 
       const decoder = new TextDecoder();
       let buffer = '';
 
-      this._readPromise = (async () => {
+      this.readPromise = (async () => {
         try {
           const iterable = toAsyncIterable(response.body);
           for await (const chunk of iterable) {
-            if (this._intentionallyStopped) break;
+            if (this.intentionallyStopped) break;
             const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
             buffer += text;
             const { events, remainder } = parseSSE(buffer);
@@ -124,58 +207,60 @@ class WhatwattEventStream {
             for (const ev of events) {
               if (ev.event === 'live' && ev.data) {
                 try {
-                  const data = JSON.parse(ev.data);
-                  this._resetHeartbeat();
-                  this.onData(data);
+                  const data = JSON.parse(ev.data) as LiveData;
+                  this.resetHeartbeat();
+                  Promise.resolve(this.onData(data))
+                    .catch((err: Error) => this.logger(`Live data handler failed: ${err.message}`));
                 } catch (err) {
-                  this.logger(`Failed to parse live data: ${err.message}`);
+                  this.logger(`Failed to parse live data: ${(err as Error).message}`);
                 }
               }
             }
           }
-        } catch (err) {
-          if (!this._intentionallyStopped && err.name !== 'AbortError') {
+        } catch (caught) {
+          const err = caught as Error;
+          if (!this.intentionallyStopped && err.name !== 'AbortError') {
             this.logger(`Event stream error: ${err.message}`);
             this.isConnected = false;
             if (this.onError) this.onError(err);
-            this._scheduleReconnect();
+            this.scheduleReconnect();
           }
         } finally {
           this.isConnected = false;
-          if (!this._intentionallyStopped && this.onDisconnect) {
+          if (!this.intentionallyStopped && this.onDisconnect) {
             this.onDisconnect();
           }
         }
       })();
 
-      await this._readPromise;
+      await this.readPromise;
     } catch (error) {
-      if (this._intentionallyStopped) return;
-      this.logger(`Failed to start event stream: ${error.message}`);
-      if (this.onError) this.onError(error);
-      this._scheduleReconnect();
+      if (this.intentionallyStopped) return;
+      this.logger(`Failed to start event stream: ${(error as Error).message}`);
+      if (this.onError) this.onError(error as Error);
+      this.scheduleReconnect();
     }
   }
 
   /**
    * Stops the SSE stream, clears reconnect timer, and invokes onDisconnect.
    */
-  stop() {
+  stop(): void {
     if (this.reconnectTimer) {
       this.homey.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
-    this._stopHeartbeat();
-    this._intentionallyStopped = true;
+    this.stopHeartbeat();
+    this.intentionallyStopped = true;
 
-    if (this._abortController) {
+    if (this.abortController) {
       this.logger('Stopping event stream');
-      this._abortController.abort();
-      this._abortController = null;
+      this.abortController.abort();
+      this.abortController = null;
     }
 
-    this._readPromise = null;
+    this.readPromise = null;
     this.isConnected = false;
 
     if (this.onDisconnect) {
@@ -183,28 +268,7 @@ class WhatwattEventStream {
     }
   }
 
-  /**
-   * Returns whether the SSE stream is currently connected.
-   * @returns {boolean}
-   */
-  isStreamConnected() {
-    return this.isConnected;
-  }
-
-  /**
-   * Returns connection status for debugging or UI display.
-   * @returns {{ connected: boolean, readyState: number, reconnectAttempts: number, url: string }}
-   */
-  getStatus() {
-    return {
-      connected: this.isConnected,
-      readyState: this.isConnected ? 1 : 0,
-      reconnectAttempts: this.reconnectAttempts,
-      url: `${this.https ? 'https' : 'http'}://${this.host}:${this.port}/api/v1/live`,
-    };
-  }
-
-  _scheduleReconnect() {
+  private scheduleReconnect(): void {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       this.logger(`Max reconnect attempts (${this.maxReconnectAttempts}) exceeded`);
       return;
@@ -238,20 +302,20 @@ class WhatwattEventStream {
             this.logger(`IP refresh failed: ${ipResult.error || 'Unknown error'}`);
           }
         } catch (error) {
-          this.logger(`IP refresh error during reconnection: ${error.message}`);
+          this.logger(`IP refresh error during reconnection: ${(error as Error).message}`);
         }
       } else {
         this.logger('Device or driver reference not available for IP refresh');
       }
 
-      this.start().catch((err) => this.logger(`Reconnect failed: ${err.message}`));
+      this.start().catch((err: Error) => this.logger(`Reconnect failed: ${err.message}`));
     }, delay);
   }
 
   /**
    * Resets reconnect attempt counter. Used when connection succeeds or settings change.
    */
-  resetReconnectCounter() {
+  resetReconnectCounter(): void {
     this.reconnectAttempts = 0;
   }
 
@@ -259,9 +323,9 @@ class WhatwattEventStream {
    * Updates connection settings. Restarts the stream if host, port, or credentials
    * change. Reconnection runs asynchronously (start is not awaited).
    *
-   * @param {Object} newOptions - New host, port, https, username, password
+   * @param newOptions - New host, port, https, username, password
    */
-  updateSettings(newOptions) {
+  updateSettings(newOptions: EventStreamSettings): void {
     const needsRestart = newOptions.host !== this.host
       || newOptions.port !== this.port
       || newOptions.https !== this.https
@@ -271,29 +335,29 @@ class WhatwattEventStream {
     if (needsRestart) {
       this.host = newOptions.host || this.host;
       this.port = newOptions.port || this.port;
-      this.https = newOptions.https || this.https;
+      this.https = newOptions.https ?? this.https;
       this.username = newOptions.username;
       this.password = newOptions.password;
-      this._authenticatedFetch = null;
-      this._authSchemeDetected = null;
+      this.authenticatedFetch = null;
+      this.authSchemeDetected = null;
 
       this.logger('Connection settings changed, restarting stream');
       this.resetReconnectCounter();
       this.stop();
-      this.start().catch((err) => this.logger(`Restart failed: ${err.message}`));
+      this.start().catch((err: Error) => this.logger(`Restart failed: ${err.message}`));
     }
   }
 
-  _startHeartbeat() {
-    this._stopHeartbeat();
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
     this.lastDataReceived = Date.now();
     this.logger(`Starting heartbeat monitoring (timeout: ${this.heartbeatTimeout}ms)`);
     this.heartbeatTimer = this.homey.setInterval(() => {
-      this._checkHeartbeat();
+      this.checkHeartbeat();
     }, this.heartbeatCheckInterval);
   }
 
-  _stopHeartbeat() {
+  private stopHeartbeat(): void {
     if (this.heartbeatTimer) {
       this.homey.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -301,11 +365,11 @@ class WhatwattEventStream {
     }
   }
 
-  _resetHeartbeat() {
+  private resetHeartbeat(): void {
     this.lastDataReceived = Date.now();
   }
 
-  _checkHeartbeat() {
+  private checkHeartbeat(): void {
     if (!this.isConnected || !this.lastDataReceived) {
       return;
     }
@@ -315,9 +379,8 @@ class WhatwattEventStream {
     if (timeSinceLastData > this.heartbeatTimeout) {
       this.logger(`Heartbeat timeout detected (${Math.round(timeSinceLastData / 1000)}s since last data), triggering reconnection`);
       this.stop();
-      this._scheduleReconnect();
+      this.scheduleReconnect();
     }
   }
-}
 
-module.exports = WhatwattEventStream;
+}
