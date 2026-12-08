@@ -1,9 +1,7 @@
-'use strict';
-
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { convertReport, convertPower, calculatePower } = require('../lib/utils');
-const { REPORT } = require('./helpers/device-server');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { convertReport, convertPower, calculatePower } from '../lib/common/report';
+import { REPORT } from './helpers/device-server';
 
 test('convertPower converts kW to W and maps invalid input to null', () => {
   assert.equal(convertPower(1.5), 1500);
@@ -45,7 +43,7 @@ test('convertReport flattens the REST report into SSE field names', () => {
 test('convertReport returns {} for missing or malformed input', () => {
   assert.deepEqual(convertReport(null), {});
   assert.deepEqual(convertReport({}), {});
-  assert.deepEqual(convertReport({ report: 'x' }), {});
+  assert.deepEqual(convertReport({ report: 'x' } as never), {});
 });
 
 test('convertReport yields null power and undefined other fields for an empty report', () => {
@@ -62,12 +60,18 @@ test('calculatePower returns import minus export in total and per phase', () => 
   });
 });
 
-test('calculatePower treats missing fields as 0 rather than null', () => {
+test('calculatePower returns null for fields the device did not report', () => {
   assert.deepEqual(calculatePower({}), {
-    total: 0, phase1: 0, phase2: 0, phase3: 0,
+    total: null, phase1: null, phase2: null, phase3: null,
   });
-  assert.deepEqual(calculatePower({ P_In: null, P_Out: 'x' }), {
-    total: 0, phase1: 0, phase2: 0, phase3: 0,
+  assert.deepEqual(calculatePower({ P_In: null, P_Out: 'x' as never }), {
+    total: null, phase1: null, phase2: null, phase3: null,
+  });
+});
+
+test('calculatePower treats a single missing direction as 0', () => {
+  assert.deepEqual(calculatePower({ P_In: 2, P_P1_Out: 1 }), {
+    total: 2, phase1: -1, phase2: null, phase3: null,
   });
 });
 

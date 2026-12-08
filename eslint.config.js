@@ -80,6 +80,28 @@ module.exports = [
     },
   },
   {
+    // These helpers have no `this.homey`; their request timers are cleared on every exit path.
+    // Disabled in config because the rule crashes on ESLint 9 whenever it reports, even when
+    // the line carries an eslint-disable comment.
+    files: ['lib/local/api.ts', 'lib/local/authentication.ts'],
+    rules: {
+      'homey-app/global-timers': 'off',
+    },
+  },
+  {
+    // Tests run under plain Node, where `this.homey` timers do not exist.
+    files: ['test/**/*.ts'],
+    rules: {
+      'homey-app/global-timers': 'off',
+      '@typescript-eslint/no-explicit-any': 'off',
+      // `test()` returns a promise that node:test tracks itself.
+      '@typescript-eslint/no-floating-promises': 'off',
+      // One-line stub methods keep the fakes readable.
+      'brace-style': 'off',
+      'max-classes-per-file': 'off',
+    },
+  },
+  {
     files: ['eslint.config.js'],
     rules: {
       '@typescript-eslint/no-require-imports': 'off',

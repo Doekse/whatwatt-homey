@@ -1,13 +1,14 @@
-'use strict';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createDevice, createDriver, DEFAULT_CAPABILITIES, type StubInit,
+} from './helpers/homey-stub';
+import WhatWattDevice from '../lib/WhatWattDevice';
+import WhatWattDriver from '../lib/WhatWattDriver';
+import type { LiveData } from '../lib/common/types';
+import { startDeviceServer, waitFor, SYSTEM } from './helpers/device-server';
 
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { createDevice, createDriver, DEFAULT_CAPABILITIES } = require('./helpers/homey-stub');
-const WhatwattDevice = require('../drivers/whatwatt-go/device');
-const WhatwattDriver = require('../drivers/whatwatt-go/driver');
-const { startDeviceServer, waitFor, SYSTEM } = require('./helpers/device-server');
-
-const LIVE = {
+const LIVE: LiveData = {
   P_In: 1.5,
   P_Out: 0.25,
   P_P1_In: 0.5,
@@ -33,16 +34,16 @@ const LIVE = {
   PF: 0.98,
 };
 
-function newDevice(init = {}) {
-  const driver = createDriver(WhatwattDriver);
-  return createDevice(WhatwattDevice, {
+function newDevice(init: StubInit = {}) {
+  const driver = createDriver(WhatWattDriver);
+  return createDevice(WhatWattDevice, {
     driver, store: { address: '127.0.0.1', port: 1 }, settings: { timeout: 2000 }, ...init,
   });
 }
 
 test('live data maps to capabilities (SSE values are kW and converted to W)', async () => {
   const device = newDevice({ settings: { _setupCompleted: true } });
-  await device._onLiveData(LIVE);
+  await device['onLiveData'](LIVE);
   assert.deepEqual(device.capabilityValues, {
     measure_power: 1250,
     'measure_power.phase1': 375,
@@ -68,37 +69,48 @@ test('live data maps to capabilities (SSE values are kW and converted to W)', as
 
 test('live data adds a missing capability when data first appears', async () => {
   const device = newDevice({ settings: { _setupCompleted: true }, capabilities: [] });
-  await device._onLiveData({ V_P2: 231 });
-  assert.deepEqual([...device.capabilities], ['measure_power', 'measure_power.phase1',
-    'measure_power.phase2', 'measure_power.phase3', 'measure_voltage.phase2']);
+  await device['onLiveData']({ V_P2: 231 });
+  assert.deepEqual([...device.capabilities], ['measure_voltage.phase2']);
 });
 
 test('live data is ignored until setup has completed', async () => {
   const device = newDevice();
-  await device._onLiveData(LIVE);
+  await device['onLiveData'](LIVE);
   assert.deepEqual(device.capabilityValues, {});
 });
 
 test('live data is ignored for a deleted device', async () => {
   const device = newDevice({ settings: { _setupCompleted: true } });
   await device.onDeleted();
-  await device._onLiveData(LIVE);
+  await device['onLiveData'](LIVE);
   assert.deepEqual(device.capabilityValues, {});
 });
 
-test('live data always yields zero power capabilities, even when fields are absent', async () => {
+test('live data without power fields writes no power values', async () => {
   const device = newDevice({ settings: { _setupCompleted: true } });
-  await device._onLiveData({});
-  assert.deepEqual(device.capabilityValues, {
-    measure_power: 0, 'measure_power.phase1': 0, 'measure_power.phase2': 0, 'measure_power.phase3': 0,
-  });
+  await device['onLiveData']({});
+  assert.deepEqual(device.capabilityValues, {});
+});
+
+test('setup keeps the power capabilities even when the report has no power fields', async () => {
+  const server = await startDeviceServer({ report: { report: {} } });
+  const device = newDevice({ store: { address: '127.0.0.1', port: server.port } });
+  try {
+    await device['syncCapabilities']();
+    for (const id of ['measure_power', 'measure_power.phase1', 'measure_power.phase2', 'measure_power.phase3']) {
+      assert.ok(device.capabilities.has(id), id);
+      assert.equal(device.capabilityValues[id], 0);
+    }
+  } finally {
+    await server.close();
+  }
 });
 
 test('setup reads the REST report and fills every capability', async () => {
   const server = await startDeviceServer({});
   const device = newDevice({ store: { address: '127.0.0.1', port: server.port } });
   try {
-    await device._initCapabilities();
+    await device['syncCapabilities']();
     assert.equal(device.capabilityValues.measure_power, 1250);
     assert.equal(device.capabilityValues.measure_voltage, 230);
     assert.equal(device.capabilityValues['meter_power.exported_tariff2'], 4);
@@ -114,10 +126,10 @@ test('meter information from /system is written to device settings', async () =>
   const server = await startDeviceServer({});
   const device = newDevice({ store: { address: '127.0.0.1', port: server.port } });
   try {
-    await device._initMeterInformation();
+    await device['syncInfo']();
     assert.deepEqual(device.settings, {
       timeout: 2000,
-      device_id: SYSTEM.device.id,
+      device_id: SYSTEM.device?.id,
       device_model: 'whatwatt Go',
       device_firmware: '1.10.0',
       meter_interface: 'MEP',
@@ -144,16 +156,16 @@ test('onInit marks the device unavailable when it is unreachable', async () => {
 
 test('onInit recovers when discovery reports a new address, and persists it', async () => {
   const server = await startDeviceServer({ liveChunks: ['event: live\ndata: {"V_P1":230}\n\n'] });
-  const driver = createDriver(WhatwattDriver, {
+  const driver = createDriver(WhatWattDriver, {
     discoveryResults: { a: { id: 'ABC123', address: '127.0.0.1', port: server.port } },
   });
   const device = newDevice({ driver, settings: { _setupCompleted: true, timeout: 2000 } });
   try {
-    device.onInit();
+    await device.onInit();
     await waitFor(() => device.capabilityValues.measure_voltage === 230);
     assert.equal(device.store.port, server.port);
     assert.equal(device.store.address, '127.0.0.1');
-    assert.equal(device.availability.available, true);
+    assert.equal(device.availability?.available, true);
   } finally {
     await device.onUninit();
     await server.close();
@@ -167,9 +179,9 @@ test('onInit connects the stream when the device is reachable', async () => {
   const device = newDevice({ store: { address: '127.0.0.1', port: server.port }, settings: { _setupCompleted: true, timeout: 2000 } });
   await device.homey.settings.set('password_ABC123', 'pw');
   try {
-    device.onInit();
+    await device.onInit();
     await waitFor(() => device.capabilityValues.measure_voltage === 229);
-    assert.equal(device.availability.available, true);
+    assert.equal(device.availability?.available, true);
   } finally {
     await device.onUninit();
     await server.close();
@@ -188,6 +200,23 @@ test('onSettings returns a message only when connection settings changed', async
     await assert.rejects(
       newDevice().onSettings({ oldSettings: {}, newSettings: {}, changedKeys: ['https'] }),
       /Failed to update connection settings: Failed to connect to whatwatt Go device/,
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('the https setting reaches the connection test, and a settings change tests with the new value', async () => {
+  const server = await startDeviceServer({});
+  const store = { address: '127.0.0.1', port: server.port };
+  try {
+    // Stored https=true against a plain-HTTP device: the connection test now fails.
+    await assert.rejects(newDevice({ store, settings: { https: true, timeout: 2000 } })['testConnection']());
+    // Turning https off must test over http (new value), not the still-stored true.
+    const device = newDevice({ store, settings: { https: true, timeout: 2000 } });
+    assert.equal(
+      await device.onSettings({ oldSettings: {}, newSettings: { https: false }, changedKeys: ['https'] }),
+      'Connection settings updated successfully',
     );
   } finally {
     await server.close();

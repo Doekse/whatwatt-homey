@@ -1,7 +1,7 @@
 {
   "name": "ch.whatwatt",
   "version": "1.0.1",
-  "main": "app.js",
+  "main": "app.ts",
   "engines": {
     "node": ">=18.0.0"
   },
@@ -9,10 +9,6 @@
     "build": "tsc",
     "lint": "eslint .",
     "test": "tsc && node --test .homeybuild/test/*.test.js"
-  },
-  "dependencies": {
-    "digest-fetch": "^2.0.3",
-    "node-fetch": "^2.7.0"
   },
   "devDependencies": {
     "@tsconfig/node16": "^16.1.3",

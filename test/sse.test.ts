@@ -1,9 +1,7 @@
-'use strict';
-
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { Readable } = require('stream');
-const { parseSSE, toAsyncIterable } = require('../lib/utils');
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'stream';
+import { parseSSE, toAsyncIterable } from '../lib/common/sse';
 
 test('parseSSE returns complete events and keeps the incomplete tail', () => {
   const { events, remainder } = parseSSE('event: live\ndata: {"a":1}\n\nevent: live\ndata: {"b"');
@@ -31,7 +29,7 @@ test('parseSSE ignores comment lines and handles CRLF inside a block', () => {
 });
 
 test('toAsyncIterable passes Node streams through', async () => {
-  const chunks = [];
+  const chunks: unknown[] = [];
   for await (const c of toAsyncIterable(Readable.from(['a', 'b']))) chunks.push(c);
   assert.deepEqual(chunks, ['a', 'b']);
 });
@@ -44,12 +42,12 @@ test('toAsyncIterable reads Web ReadableStreams', async () => {
       controller.close();
     },
   });
-  const chunks = [];
-  for await (const c of toAsyncIterable(body)) chunks.push(Array.from(c));
+  const chunks: number[][] = [];
+  for await (const c of toAsyncIterable(body)) chunks.push(Array.from(c as Uint8Array));
   assert.deepEqual(chunks, [[1], [2]]);
 });
 
 test('toAsyncIterable rejects empty and unsupported bodies', () => {
   assert.throws(() => toAsyncIterable(null), /Response body is empty/);
-  assert.throws(() => toAsyncIterable({}), /Unsupported stream type/);
+  assert.throws(() => toAsyncIterable({} as never), /Unsupported stream type/);
 });

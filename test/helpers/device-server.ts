@@ -1,16 +1,16 @@
-'use strict';
-
 /**
  * Fake whatwatt Go HTTP API for tests: /api/v1/system, /api/v1/report and the
  * /api/v1/live SSE stream, with optional Basic or Digest protection.
  */
 
-const crypto = require('crypto');
-const http = require('http');
+import crypto from 'crypto';
+import http from 'http';
+import type { Socket } from 'net';
+import type { ReportResponse, SystemInfo } from '../../lib/common/types';
 
-const md5 = (s) => crypto.createHash('md5').update(s).digest('hex');
+const md5 = (s: string) => crypto.createHash('md5').update(s).digest('hex');
 
-const SYSTEM = {
+export const SYSTEM: SystemInfo = {
   device: { id: 'ABC123', model: 'whatwatt Go', firmware: '1.10.0' },
   meter: {
     interface: 'MEP',
@@ -24,7 +24,7 @@ const SYSTEM = {
   },
 };
 
-const REPORT = {
+export const REPORT: ReportResponse = {
   report: {
     instantaneous_power: {
       active: {
@@ -53,28 +53,36 @@ const REPORT = {
   },
 };
 
-function parseAuthParams(header) {
-  const params = {};
+function parseAuthParams(header: string): Record<string, string> {
+  const params: Record<string, string> = {};
   for (const m of header.matchAll(/(\w+)=("[^"]*"|[^,\s]+)/g)) {
     params[m[1]] = m[2].replace(/^"|"$/g, '');
   }
   return params;
 }
 
-/**
- * @param {Object} [opts]
- * @param {'basic'|'digest'|string} [opts.auth] Protection scheme; a custom string is sent verbatim as the challenge.
- * @param {string} [opts.password] Password for the protected modes (username is empty).
- * @param {string[]} [opts.liveChunks] Raw SSE chunks written to /api/v1/live after connect.
- */
-async function startDeviceServer(opts = {}) {
-  const { auth = null, password = '', liveChunks = [] } = opts;
-  const state = {
-    requests: [], liveConnections: 0, authHeaders: [],
-  };
-  const sockets = new Set();
+/** Options for {@link startDeviceServer}. */
+export interface DeviceServerOptions {
+  /** Protection scheme; any other string is sent verbatim as the challenge. */
+  auth?: 'basic' | 'digest' | string | null;
+  /** Password for the protected modes (username is empty). */
+  password?: string;
+  /** Raw SSE chunks written to /api/v1/live after connect. */
+  liveChunks?: string[];
+  /** Replaces the /api/v1/report body. */
+  report?: ReportResponse;
+}
 
-  function authorized(req) {
+export async function startDeviceServer(opts: DeviceServerOptions = {}) {
+  const {
+    auth = null, password = '', liveChunks = [], report = REPORT,
+  } = opts;
+  const state = {
+    requests: [] as string[], liveConnections: 0, authHeaders: [] as string[],
+  };
+  const sockets = new Set<Socket>();
+
+  function authorized(req: http.IncomingMessage): boolean {
     if (!auth) return true;
     const header = req.headers.authorization || '';
     state.authHeaders.push(header);
@@ -92,10 +100,10 @@ async function startDeviceServer(opts = {}) {
     return false;
   }
 
-  function challenge() {
+  function challenge(): string {
     if (auth === 'basic') return 'Basic realm="whatwatt"';
     if (auth === 'digest') return 'Digest realm="whatwatt", nonce="abc123nonce", qop="auth", algorithm=MD5, opaque="op"';
-    return auth;
+    return auth as string;
   }
 
   const server = http.createServer((req, res) => {
@@ -110,7 +118,7 @@ async function startDeviceServer(opts = {}) {
       res.end(JSON.stringify(SYSTEM));
     } else if (req.url === '/api/v1/report') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(REPORT));
+      res.end(JSON.stringify(report));
     } else if (req.url === '/api/v1/live') {
       state.liveConnections++;
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -125,27 +133,23 @@ async function startDeviceServer(opts = {}) {
     socket.on('close', () => sockets.delete(socket));
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
 
   return {
-    port: server.address().port,
+    port: (server.address() as { port: number }).port,
     state,
     async close() {
       sockets.forEach((s) => s.destroy());
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise((resolve) => { server.close(resolve); });
     },
   };
 }
 
 /** Polls until predicate is truthy or fails after timeout. */
-async function waitFor(predicate, timeout = 3000) {
+export async function waitFor(predicate: () => unknown, timeout = 3000): Promise<void> {
   const start = Date.now();
   while (!predicate()) {
     if (Date.now() - start > timeout) throw new Error('waitFor timed out');
     await new Promise((r) => setTimeout(r, 10));
   }
 }
-
-module.exports = {
-  startDeviceServer, waitFor, SYSTEM, REPORT,
-};
